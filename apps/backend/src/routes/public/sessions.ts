@@ -29,12 +29,7 @@ import { csatSubmissionSchema } from '../../services/csat.js';
 import { summarizeError } from '../../services/error-sanitizer.js';
 import { isOriginAllowed } from '../../services/origin-policy.js';
 import { isApiError } from '../../services/api-errors.js';
-import {
-  buildBookingDateQuestion,
-  buildBookingStateContext,
-  deriveBookingContext,
-  parseBookingContext,
-} from '../../services/booking-context.js';
+import { needsBookingSlotHistory, prepareBookingTurn } from '../../services/booking-context.js';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -345,13 +340,36 @@ const publicSessionRoutes: FastifyPluginAsync = async (fastify) => {
         },
         select: { id: true, name: true },
       });
-      const bookingContext = deriveBookingContext(
+      const timeZone = await getBusinessTimezone(session.agent.id);
+      const previousMessage = /\p{L}/u.test(text)
+        ? null
+        : await prisma.message.findFirst({
+            where: { sessionId },
+            orderBy: { createdAt: 'desc' },
+            select: { content: true },
+          });
+      const visitorHistory = needsBookingSlotHistory(session.bookingContext)
+        ? await prisma.message.findMany({
+            where: { sessionId, role: 'USER', authorType: 'VISITOR' },
+            orderBy: { createdAt: 'desc' },
+            select: { content: true, createdAt: true },
+            take: 30,
+          })
+        : [];
+      const {
+        context: bookingContext,
+        question: bookingQuestion,
+        modelContext,
+      } = prepareBookingTurn(
         session.bookingContext,
         text,
         activeServices,
         activeSpecialists,
+        new Date(),
+        timeZone,
+        previousMessage?.content ?? session.language ?? '',
+        visitorHistory,
       );
-      const bookingDateRequired = bookingContext?.needsDate === true;
       // Save user message
       const visitorMessage = await prisma.message.create({
         data: { sessionId, role: 'USER', content: text, authorType: 'VISITOR' },
@@ -420,17 +438,8 @@ const publicSessionRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       try {
-        if (bookingDateRequired && bookingContext) {
-          const previousMessage = await prisma.message.findFirst({
-            where: { sessionId, id: { not: visitorMessage.id } },
-            orderBy: { createdAt: 'desc' },
-            select: { content: true },
-          });
-          const fullText = buildBookingDateQuestion(
-            bookingContext.serviceName,
-            text,
-            previousMessage?.content ?? session.language ?? '',
-          );
+        if (bookingQuestion) {
+          const fullText = bookingQuestion;
           sseWrite(raw, 'typing', { typing: true });
           sseWrite(raw, 'delta', { text: fullText });
           const assistantMsg = await prisma.message.create({
@@ -483,15 +492,10 @@ const publicSessionRoutes: FastifyPluginAsync = async (fastify) => {
         // Get business hours context for system prompt
         const inHours = await isBusinessHoursNow(agent.id);
         const outOfHoursMsg = inHours ? null : await getOutOfHoursMessage(agent.id);
-        const timeZone = await getBusinessTimezone(agent.id);
         const now = formatBusinessNow(timeZone);
         const businessHoursContext = inHours
           ? `Current business date and time: ${now}. Operators are currently available. Use this date/time as the source of truth for relative dates such as today, tomorrow, and this week. Do not infer the current date from model memory. You may escalate to a human if needed.`
           : `Current business date and time: ${now}. This is OUTSIDE business hours. Use this date/time as the source of truth for relative dates such as today, tomorrow, and this week. Do not infer the current date from model memory. ${outOfHoursMsg ?? 'Operators are not available right now.'}. If the user needs human assistance, inform them and offer to collect their contact info for a callback.`;
-        const bookingStateContext = buildBookingStateContext(bookingContext);
-        const groupBookingContext = bookingContext?.groupParticipants
-          ? `## Group booking state\n\nThe visitor has already confirmed ${bookingContext.groupParticipants} group participant(s). Do not ask about participant count again. When creating this group appointment, pass group_participants=${bookingContext.groupParticipants}.`
-          : null;
 
         // Build prompt
         const messages = buildMessages({
@@ -503,9 +507,7 @@ const publicSessionRoutes: FastifyPluginAsync = async (fastify) => {
           })),
           summary: session.summary,
           userText: text,
-          businessHoursContext: [businessHoursContext, bookingStateContext, groupBookingContext]
-            .filter(Boolean)
-            .join('\n\n'),
+          businessHoursContext: [businessHoursContext, modelContext].filter(Boolean).join('\n\n'),
         });
 
         // Resolve LLM API key
@@ -616,7 +618,7 @@ const publicSessionRoutes: FastifyPluginAsync = async (fastify) => {
               sessionId,
               agentId: agent.id,
               tenantId: session.agent.tenantId,
-              bookingContext: parseBookingContext(bookingContext),
+              bookingContext,
               visitorText: text,
               entitlements: fastify.deps.entitlements,
               realtime: fastify.deps.realtime,
