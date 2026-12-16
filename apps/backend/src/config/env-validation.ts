@@ -35,6 +35,11 @@ export const envSchema = z
     QDRANT_URL: z.string().default('http://localhost:6333'),
     QDRANT_API_KEY: z.string().optional(),
     MAX_DOCUMENT_SIZE_MB: z.coerce.number().int().positive().default(50),
+    START_BACKGROUND_WORKERS: z
+      .string()
+      .trim()
+      .pipe(z.stringbool({ truthy: ['true', '1', 'yes'], falsy: ['false', '0', 'no'] }))
+      .default(false),
     // Phase 4 — Chat Engine
     OPENROUTER_BASE_URL: z.string().url().default('https://openrouter.ai/api/v1'),
     OPENROUTER_API_KEY: z.string().default(''),

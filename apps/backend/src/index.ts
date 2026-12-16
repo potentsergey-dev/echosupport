@@ -3,7 +3,7 @@ import { env } from './config/env.js';
 import { prisma } from './db/prisma.js';
 
 async function main() {
-  const server = await buildServer();
+  const server = await buildServer({ startBackgroundWorkers: env.START_BACKGROUND_WORKERS });
   let shuttingDown = false;
 
   const shutdown = async (signal: NodeJS.Signals) => {
@@ -25,9 +25,15 @@ async function main() {
     await server.listen({ port: env.PORT, host: env.HOST });
   } catch (err) {
     server.log.error(err);
-    await server.close().catch(() => prisma.$disconnect());
+    await server.close().catch((closeError: unknown) => {
+      server.log.error(closeError, 'Graceful shutdown failed');
+    });
     process.exit(1);
   }
 }
 
-void main();
+void main().catch(async (error: unknown) => {
+  console.error('API failed to start', error);
+  await prisma.$disconnect().catch(() => undefined);
+  process.exit(1);
+});

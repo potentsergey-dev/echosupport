@@ -9,19 +9,28 @@
  */
 
 import { prisma } from '../db/prisma.js';
+import type { WorkerHandle } from '../contracts/infrastructure.js';
 
 let interval: ReturnType<typeof setInterval> | null = null;
+let owners = 0;
 
-export async function startOperatorNotifier(): Promise<void> {
-  if (interval) return;
-  interval = setInterval(() => void processNotifications(), 10_000);
-}
+export async function startOperatorNotifier(): Promise<WorkerHandle> {
+  interval ??= setInterval(() => void processNotifications(), 10_000);
+  owners++;
 
-export function stopOperatorNotifier(): void {
-  if (interval) {
-    clearInterval(interval);
-    interval = null;
-  }
+  // Keep one outbox poller per process while any worker still owns it.
+  let stopped = false;
+  return {
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      owners--;
+      if (owners === 0 && interval !== null) {
+        clearInterval(interval);
+        interval = null;
+      }
+    },
+  };
 }
 
 export async function processNotifications(): Promise<void> {
