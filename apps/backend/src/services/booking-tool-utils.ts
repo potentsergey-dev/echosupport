@@ -6,7 +6,7 @@ export interface BookingDateRange {
   dateTo: string;
 }
 
-function getZonedDateParts(date: Date, timeZone: string) {
+export function getZonedDateParts(date: Date, timeZone: string) {
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone,
     weekday: 'short',
@@ -25,7 +25,7 @@ interface SpecialistCandidate {
   matchingHints?: string[];
 }
 
-function addDays(dateKey: string, days: number): string {
+export function addDays(dateKey: string, days: number): string {
   const [year, month, day] = dateKey.split('-').map(Number);
   return new Date(Date.UTC(year!, month! - 1, day! + days)).toISOString().slice(0, 10);
 }
@@ -49,7 +49,7 @@ export function resolveRelativeBookingDateRange(
     /(?:эт|текущ)\p{L}*\s+недел\p{L}*/u.test(normalized)
   ) {
     kind = 'this_week';
-  } else if (/\btomorrow\b/.test(normalized) || normalized.includes('завтра')) {
+  } else if (/\btomorrow\b|(?<!\p{L})завтра(?!\p{L})/u.test(normalized)) {
     kind = 'tomorrow';
   } else if (/\btoday\b/.test(normalized) || normalized.includes('сегодня')) {
     kind = 'today';
