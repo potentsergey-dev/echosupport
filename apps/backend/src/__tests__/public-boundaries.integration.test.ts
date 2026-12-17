@@ -215,13 +215,301 @@ describe('public chat/STT/provider boundaries (PostgreSQL)', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await app.close();
+    const agent = await prisma.agent.findUnique({
+      where: { id: fixture.agentA },
+      select: { tenantId: true },
+    });
+    if (agent) {
+      const where = { tenantId: agent.tenantId };
+      await prisma.appointment.deleteMany({ where });
+      await prisma.service.deleteMany({ where });
+      await prisma.specialist.deleteMany({ where });
+    }
     vi.clearAllMocks();
   });
 
   afterAll(async () => {
     await prisma.tenant.deleteMany();
     await prisma.$disconnect();
+  });
+
+  it('keeps booking decisions across visitor messages and enforces the selected group slot', async () => {
+    vi.setSystemTime(new Date('2099-12-01T22:00:00Z'));
+    const agent = await prisma.agent.update({
+      where: { id: fixture.agentA },
+      data: { maxMessagesPerHourPerVisitor: 30, maxMessageLength: 300 },
+    });
+    const createSpecialist = (name: string) =>
+      prisma.specialist.create({
+        data: {
+          tenantId: agent.tenantId,
+          name,
+          workingHours: {
+            create: Array.from({ length: 7 }, (_, dayOfWeek) => ({
+              dayOfWeek,
+              fromMinutes: 540,
+              toMinutes: 720,
+            })),
+          },
+        },
+      });
+    const [anna, eva] = await Promise.all([
+      createSpecialist('Анна Левина'),
+      createSpecialist('Ева Король'),
+    ]);
+    const [classService, lesson] = await Promise.all([
+      prisma.service.create({
+        data: {
+          tenantId: agent.tenantId,
+          specialistId: anna.id,
+          name: 'Group class',
+          durationMin: 60,
+          isGroup: true,
+          capacity: 2,
+        },
+      }),
+      prisma.service.create({
+        data: {
+          tenantId: agent.tenantId,
+          specialistId: eva.id,
+          name: 'Private lesson',
+          durationMin: 60,
+        },
+      }),
+    ]);
+    await prisma.session.update({
+      where: { id: fixture.sessionA },
+      data: { expiresAt: new Date('2100-01-01T00:00:00Z') },
+    });
+    const state = async () =>
+      (
+        await prisma.session.findUniqueOrThrow({
+          where: { id: fixture.sessionA },
+        })
+      ).bookingContext;
+    const appointments = () => prisma.appointment.findMany({ where: { tenantId: agent.tenantId } });
+    let checkToolResult: (() => void) | undefined;
+    const post = async (text: string) => {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/v1/public/sessions/' + fixture.sessionA + '/messages',
+        headers: { 'x-agent-key': fixture.agentAKey },
+        payload: { text },
+      });
+      expect(response.statusCode).toBe(200);
+      const events = parseSse(response.body);
+      checkToolResult?.();
+      checkToolResult = undefined;
+      expect(events.map(({ event }) => event)).toContain('done');
+      return events;
+    };
+    const tool = (
+      name: string,
+      args: Record<string, unknown>,
+      expected: Record<string, unknown>,
+    ) => {
+      let toolResult: unknown;
+      checkToolResult = () => expect(toolResult).toMatchObject(expected);
+      const usage = { tokensIn: 0, tokensOut: 0 };
+      vi.mocked(chatStream)
+        .mockResolvedValueOnce({ usage, toolCalls: [{ id: 'tool-1', name, arguments: args }] })
+        .mockImplementationOnce(async (messages, _model, _key, onDelta) => {
+          const result = messages.find(({ role }) => role === 'tool');
+          toolResult = JSON.parse(String(result?.content)) as unknown;
+          onDelta('Booking result');
+          return { usage };
+        });
+    };
+    const request = {
+      starts_at: '2099-12-03 09:00',
+      name: 'Visitor Example',
+      phone: '+375291234567',
+    };
+
+    await post('Хочу к Анне');
+    expect(await state()).toMatchObject({ specialistId: anna.id });
+    await post('Group class');
+    expect(await state()).toMatchObject({
+      serviceId: classService.id,
+      specialistId: anna.id,
+      needsDate: true,
+    });
+
+    tool(
+      'find_available_slots',
+      { date_from: '2099-12-04', date_to: '2099-12-04' },
+      {
+        slots: expect.arrayContaining([
+          expect.objectContaining({ bookingValue: '2099-12-03 09:00', remainingSeats: 2 }),
+        ]),
+      },
+    );
+    const availability = await post('На завтра');
+    expect(availability).toContainEqual({
+      event: 'quick_replies',
+      data: { replies: expect.arrayContaining(['3 дек 09:00', 'Другой день']) as unknown },
+    });
+    tool('create_appointment_request', request, { error: 'EXPLICIT_SLOT_SELECTION_REQUIRED' });
+    await post('Покажи время на завтра');
+    expect(await appointments()).toHaveLength(0);
+
+    tool(
+      'find_available_slots',
+      {},
+      {
+        slots: expect.arrayContaining([
+          expect.objectContaining({ bookingValue: '2099-12-03 09:00' }),
+        ]),
+      },
+    );
+    await post('Другой день');
+    expect(await state()).toMatchObject({
+      serviceId: classService.id,
+      specialistId: anna.id,
+      alternativeDatesRequested: true,
+    });
+
+    await post('3 дек 09:00');
+    expect(await state()).toMatchObject({ dateFrom: '2099-12-03', selectedSlotTime: '09:00' });
+
+    const updatedChoice = await prisma.message.updateMany({
+      where: { sessionId: fixture.sessionA, role: 'USER', content: '3 дек 09:00' },
+      data: { createdAt: new Date('2099-12-01T22:00:01Z') },
+    });
+    expect(updatedChoice.count).toBe(1);
+    // Simulate a session written by an older backend, before exact local dates were stored.
+    await prisma.session.update({
+      where: { id: fixture.sessionA },
+      data: {
+        bookingContext: {
+          serviceId: classService.id,
+          serviceName: classService.name,
+          specialistId: anna.id,
+          specialistName: anna.name,
+          selectedSlot: true,
+          selectedSlotTime: '09:00',
+        },
+      },
+    });
+    await post('3 человека');
+    expect(await state()).toMatchObject({ dateFrom: '2099-12-03', groupParticipants: 3 });
+
+    tool(
+      'create_appointment_request',
+      { ...request, starts_at: '2099-12-04 09:00' },
+      {
+        error: 'SELECTED_SLOT_TIME_MISMATCH',
+      },
+    );
+    await post('Visitor Example +375291234567');
+    tool(
+      'create_appointment_request',
+      { ...request, group_participants: 1 },
+      {
+        success: false,
+        error: expect.stringContaining('not enough free seats') as unknown,
+      },
+    );
+    await post('Подтверждаю контакты');
+    expect(await appointments()).toHaveLength(0);
+
+    tool(
+      'create_appointment_request',
+      { ...request, starts_at: '2099-12-03T06:00:00Z' },
+      { success: true },
+    );
+    await post('2 человека');
+    const saved = await appointments();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({
+      sessionId: fixture.sessionA,
+      specialistId: anna.id,
+      serviceId: classService.id,
+      startsAt: new Date('2099-12-03T06:00:00Z'),
+      visitorName: request.name,
+      visitorPhone: request.phone,
+      participantCount: 2,
+    });
+
+    const clarification = await post('Хочу к Еве');
+    expect(clarification).toContainEqual({
+      event: 'delta',
+      data: { text: 'Укажите, пожалуйста, дату записи.' },
+    });
+    expect(await state()).toEqual({
+      needsDate: true,
+      specialistId: eva.id,
+      specialistName: eva.name,
+    });
+    await post('Private lesson');
+    expect(await state()).toMatchObject({ serviceId: lesson.id, needsDate: true });
+    await post('2099-12-03 10:00');
+    await post('Group class');
+    expect(await state()).toEqual({
+      needsDate: true,
+      serviceId: classService.id,
+      serviceName: classService.name,
+    });
+  });
+
+  it('offers compatible specialists when the visitor asks for availability without choosing one', async () => {
+    vi.setSystemTime(new Date('2099-12-01T22:00:00Z'));
+    const agent = await prisma.agent.update({
+      where: { id: fixture.agentA },
+      data: { maxMessageLength: 300 },
+    });
+    const [compatible, incompatible] = await Promise.all(
+      (['Compatible', 'Incompatible'] as const).map((name) =>
+        prisma.specialist.create({
+          data: {
+            tenantId: agent.tenantId,
+            name,
+            workingHours: { create: { dayOfWeek: 4, fromMinutes: 540, toMinutes: 600 } },
+          },
+        }),
+      ),
+    );
+    const service = await prisma.service.create({
+      data: {
+        tenantId: agent.tenantId,
+        name: 'Face practice',
+        specialistId: compatible!.id,
+        durationMin: 60,
+      },
+    });
+    await prisma.session.update({
+      where: { id: fixture.sessionA },
+      data: { expiresAt: new Date('2100-01-01T00:00:00Z') },
+    });
+    const usage = { tokensIn: 0, tokensOut: 0 };
+    vi.mocked(chatStream)
+      .mockResolvedValueOnce({
+        usage,
+        toolCalls: [{ id: 'tool-1', name: 'find_available_slots', arguments: {} }],
+      })
+      .mockImplementationOnce(async (messages, _model, _key, onDelta) => {
+        const result = String(messages.find(({ role }) => role === 'tool')?.content);
+        expect(result).toContain(compatible!.id);
+        expect(result).not.toContain(incompatible!.id);
+        expect(result).toContain(service.id);
+        expect(result).toContain('2099-12-03 09:00');
+        onDelta('Available at 09:00');
+        return { usage };
+      });
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/public/sessions/' + fixture.sessionA + '/messages',
+      headers: { 'x-agent-key': fixture.agentAKey },
+      payload: { text: 'Face practice завтра' },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(parseSse(response.body)).toContainEqual({
+      event: 'delta',
+      data: { text: 'Available at 09:00' },
+    });
+    expect(await prisma.appointment.count({ where: { tenantId: agent.tenantId } })).toBe(0);
   });
 
   it('creates sessions only for active agent keys and allowed origins', async () => {

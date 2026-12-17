@@ -27,14 +27,16 @@ import {
 import { normalizeQuickReplies } from './quick-replies.js';
 import { getBookableServiceForSpecialist } from './booking.js';
 import { createBooking } from './booking-mutations.js';
-import {
-  buildSlotQuickReplies,
-  matchSpecialistsByName,
-  resolveRelativeBookingDateRange,
-} from './booking-tool-utils.js';
+import { buildSlotQuickReplies, matchSpecialistsByName } from './booking-tool-utils.js';
 import { getActiveServicesForSpecialist } from './specialist-services.js';
-import type { BookingContext } from './booking-context.js';
-import { hasExplicitBookingDateTime } from './booking-context.js';
+import {
+  applyBookingSelection,
+  normalizeBookingLookup,
+  resolveBookingParticipants,
+  resolveBookingSearch,
+  resolveBookingStart,
+  type BookingContext,
+} from './booking-context.js';
 import type {
   EntitlementService,
   EntitlementSnapshot,
@@ -73,19 +75,6 @@ function buildSpecialistMatchingHints(name: string): string[] {
     ...russianNameForms(firstName ?? ''),
     ...russianNameForms(lastName ?? ''),
   ]);
-}
-
-function normalizeBookingLookup(value: string): string {
-  return value
-    .toLocaleLowerCase('ru-RU')
-    .replace(/ё/g, 'е')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim();
-}
-
-function addDaysToDateKey(dateKey: string, days: number): string {
-  const [year, month, day] = dateKey.split('-').map(Number);
-  return new Date(Date.UTC(year!, month! - 1, day! + days)).toISOString().slice(0, 10);
 }
 
 // ── Tool schemas (OpenAI function-calling format) ─────────────────────────────
@@ -307,75 +296,11 @@ export interface ToolExecutionContext {
   visitorText?: string;
 }
 
-function pendingBookingDateResult(): ToolResult {
-  return {
-    result: JSON.stringify({
-      error: 'DATE_REQUIRED_FOR_NEW_SERVICE',
-      instruction:
-        'The visitor changed to a new service without providing a date. Ask only which date they want before requesting contacts, participants, availability, or creating an appointment.',
-    }),
-  };
-}
-
-function bookingSelectionRequiredResult(): ToolResult {
-  return {
-    result: JSON.stringify({
-      error: 'EXPLICIT_SLOT_SELECTION_REQUIRED',
-      instruction:
-        'Do not create an appointment yet. Ask the visitor to choose one exact date and time from the available slots.',
-    }),
-  };
-}
-function matchesSelectedSlotTime(ctx: ToolExecutionContext, startsAt: string): boolean {
-  const selectedSlotTime = ctx.bookingContext?.selectedSlotTime;
-  if (!selectedSlotTime) return true;
-  return startsAt.includes(` ${selectedSlotTime}`) || startsAt.includes(`T${selectedSlotTime}`);
-}
-
-function selectedSlotMismatchResult(): ToolResult {
-  return {
-    result: JSON.stringify({
-      error: 'SELECTED_SLOT_TIME_MISMATCH',
-      instruction:
-        'Do not create an appointment for a different time. Use the exact time the visitor selected, or ask them to choose a slot again.',
-    }),
-  };
-}
-function needsNewBookingDate(
-  ctx: ToolExecutionContext,
-  serviceId: string | undefined,
-  serviceName: string,
-): boolean {
-  const bookingContext = ctx.bookingContext;
-  if (!bookingContext?.needsDate) return false;
-  return (
-    bookingContext.serviceId === serviceId ||
-    normalizeBookingLookup(bookingContext.serviceName) === normalizeBookingLookup(serviceName)
-  );
-}
 export interface ToolResult {
   result: string;
   /** Side effects that need to be communicated to the SSE layer */
   sideEffect?: 'handoff_requested';
   quickReplies?: string[];
-}
-
-function selectedBookingServiceMismatchResult(bookingContext: BookingContext): ToolResult {
-  return {
-    result: JSON.stringify({
-      error: 'SELECTED_SERVICE_MISMATCH',
-      instruction: `The visitor has already selected "${bookingContext.serviceName}". Keep that exact service and search for slots; do not ask for confirmation or switch to another service unless the visitor explicitly names one.`,
-    }),
-  };
-}
-
-function selectedBookingSpecialistMismatchResult(bookingContext: BookingContext): ToolResult {
-  return {
-    result: JSON.stringify({
-      error: 'SELECTED_SPECIALIST_MISMATCH',
-      instruction: `The visitor has already selected "${bookingContext.specialistName}". Keep that exact specialist and search for slots unless the visitor explicitly names another specialist.`,
-    }),
-  };
 }
 
 export async function executeTool(
@@ -613,38 +538,18 @@ export async function executeTool(
     }
 
     case 'find_available_slots': {
-      let specialistId = String(args['specialist_id'] ?? '').trim();
-      let specialistName = String(args['specialist_name'] ?? '').trim();
-      let serviceId = args['service_id'] ? String(args['service_id']).trim() : '';
-      let serviceName = String(args['service_name'] ?? '').trim();
-      let dateFrom = String(args['date_from'] ?? '');
-      let dateTo = String(args['date_to'] ?? '');
-      const searchNextAvailable = args['search_next_available'] === true;
-      const selectedBooking = ctx.bookingContext;
-
-      if (selectedBooking) {
-        const suppliedDifferentService =
-          (serviceId && serviceId !== selectedBooking.serviceId) ||
-          (serviceName &&
-            normalizeBookingLookup(serviceName) !==
-              normalizeBookingLookup(selectedBooking.serviceName));
-        if (suppliedDifferentService) return selectedBookingServiceMismatchResult(selectedBooking);
-
-        serviceId = selectedBooking.serviceId;
-        serviceName = selectedBooking.serviceName;
-
-        if (selectedBooking.specialistId) {
-          if (specialistId && specialistId !== selectedBooking.specialistId) {
-            return selectedBookingSpecialistMismatchResult(selectedBooking);
-          }
-          specialistId = selectedBooking.specialistId;
-          specialistName = selectedBooking.specialistName ?? specialistName;
-        }
-      }
-
-      if (needsNewBookingDate(ctx, serviceId || undefined, serviceName)) {
-        return pendingBookingDateResult();
-      }
+      const selection = applyBookingSelection(
+        {
+          specialistId: String(args['specialist_id'] ?? '').trim(),
+          specialistName: String(args['specialist_name'] ?? '').trim(),
+          serviceId: String(args['service_id'] ?? '').trim(),
+          serviceName: String(args['service_name'] ?? '').trim(),
+        },
+        ctx.bookingContext,
+      );
+      if ('error' in selection) return { result: JSON.stringify(selection) };
+      const { specialistName = '' } = selection;
+      let { specialistId = '', serviceId = '', serviceName = '' } = selection;
 
       if (!specialistId && !specialistName && !serviceId && !serviceName) {
         return {
@@ -663,19 +568,18 @@ export async function executeTool(
 
       const timeZone = await getBusinessTimezone(ctx.agentId);
       const now = new Date();
-      if (searchNextAvailable) {
-        const tomorrow = addDaysToDateKey(getZonedDateTimeParts(now, timeZone).dateKey, 1);
-        dateFrom = tomorrow;
-        dateTo = addDaysToDateKey(tomorrow, 13);
-      }
-      const relativeDateText = [ctx.visitorText, args['relative_date']].filter(Boolean).join(' ');
-      const relativeRange = searchNextAvailable
-        ? null
-        : resolveRelativeBookingDateRange(relativeDateText, now, timeZone);
-      if (relativeRange) {
-        dateFrom = relativeRange.dateFrom;
-        dateTo = relativeRange.dateTo;
-      }
+      const { dateFrom, dateTo, searchNextAvailable, relativeKind } = resolveBookingSearch(
+        {
+          dateFrom: String(args['date_from'] ?? ''),
+          dateTo: String(args['date_to'] ?? ''),
+          relativeDate: String(args['relative_date'] ?? ''),
+          searchNextAvailable: args['search_next_available'] === true,
+        },
+        ctx.bookingContext,
+        ctx.visitorText,
+        now,
+        timeZone,
+      );
       if (!dateFrom || !dateTo) {
         return {
           result: JSON.stringify({
@@ -932,7 +836,7 @@ export async function executeTool(
           result: JSON.stringify({
             error: 'NO_SLOTS',
             timeZone,
-            dateRange: { dateFrom, dateTo, kind: relativeRange?.kind ?? 'explicit' },
+            dateRange: { dateFrom, dateTo, kind: relativeKind ?? 'explicit' },
             specialist: { id: specialist.id, name: specialist.name, role: specialist.role },
             service: { id: bookableService.id, name: bookableService.name },
             instruction: searchNextAvailable
@@ -946,7 +850,7 @@ export async function executeTool(
       return {
         result: JSON.stringify({
           timeZone,
-          dateRange: { dateFrom, dateTo, kind: relativeRange?.kind ?? 'explicit' },
+          dateRange: { dateFrom, dateTo, kind: relativeKind ?? 'explicit' },
           specialist: { id: specialist.id, name: specialist.name, role: specialist.role },
           service: {
             id: bookableService.id,
@@ -964,58 +868,24 @@ export async function executeTool(
     }
 
     case 'create_appointment_request': {
-      let specialistId = String(args['specialist_id'] ?? '').trim();
-      let specialistName = String(args['specialist_name'] ?? '').trim();
-      let serviceId = args['service_id'] ? String(args['service_id']).trim() : undefined;
-      let serviceName = String(args['service_name'] ?? '').trim();
+      const selection = applyBookingSelection(
+        {
+          specialistId: String(args['specialist_id'] ?? '').trim(),
+          specialistName: String(args['specialist_name'] ?? '').trim(),
+          serviceId: String(args['service_id'] ?? '').trim(),
+          serviceName: String(args['service_name'] ?? '').trim(),
+        },
+        ctx.bookingContext,
+      );
+      if ('error' in selection) return { result: JSON.stringify(selection) };
+      const { specialistName = '', serviceName = '' } = selection;
+      let { specialistId = '', serviceId } = selection;
       const startsAtStr = String(args['starts_at'] ?? '');
       const name = String(args['name'] ?? '').trim();
       const phone = String(args['phone'] ?? '').trim();
       const email = args['email'] ? String(args['email']).trim() : undefined;
-      const savedGroupParticipants = ctx.bookingContext?.groupParticipants;
-      const hasGroupParticipants =
-        args['group_participants'] !== undefined || savedGroupParticipants !== undefined;
-      const requestedParticipantsRaw = Number(
-        args['group_participants'] ?? savedGroupParticipants ?? 1,
-      );
-      const requestedParticipants = Number.isInteger(requestedParticipantsRaw)
-        ? requestedParticipantsRaw
-        : 1;
-      const selectedBooking = ctx.bookingContext;
-
-      if (selectedBooking) {
-        const suppliedDifferentService =
-          (serviceId && serviceId !== selectedBooking.serviceId) ||
-          (serviceName &&
-            normalizeBookingLookup(serviceName) !==
-              normalizeBookingLookup(selectedBooking.serviceName));
-        if (suppliedDifferentService) return selectedBookingServiceMismatchResult(selectedBooking);
-
-        serviceId = selectedBooking.serviceId;
-        serviceName = selectedBooking.serviceName;
-
-        if (selectedBooking.specialistId) {
-          if (specialistId && specialistId !== selectedBooking.specialistId) {
-            return selectedBookingSpecialistMismatchResult(selectedBooking);
-          }
-          specialistId = selectedBooking.specialistId;
-          specialistName = selectedBooking.specialistName ?? specialistName;
-        }
-      }
-
-      if (needsNewBookingDate(ctx, serviceId, serviceName)) {
-        return pendingBookingDateResult();
-      }
-      if (
-        ctx.visitorText &&
-        !hasExplicitBookingDateTime(ctx.visitorText) &&
-        !ctx.bookingContext?.selectedSlot
-      ) {
-        return bookingSelectionRequiredResult();
-      }
-      if (!matchesSelectedSlotTime(ctx, startsAtStr)) {
-        return selectedSlotMismatchResult();
-      }
+      const { specified: hasGroupParticipants, count: requestedParticipants } =
+        resolveBookingParticipants(ctx.bookingContext, args['group_participants']);
 
       // Validate inputs
       if (!specialistId && !specialistName)
@@ -1038,7 +908,11 @@ export async function executeTool(
               'Ask the visitor to choose a service before creating the appointment. Do not create an appointment without a service.',
           }),
         };
-      if (requestedParticipants < 1 || requestedParticipants > 20)
+      if (
+        !Number.isInteger(requestedParticipants) ||
+        requestedParticipants < 1 ||
+        requestedParticipants > 20
+      )
         return {
           result: JSON.stringify({
             success: false,
@@ -1054,10 +928,15 @@ export async function executeTool(
       }
 
       const timeZone = await getBusinessTimezone(ctx.agentId);
-      const startsAt = parseBusinessDateTime(startsAtStr, timeZone);
-      if (isNaN(startsAt.getTime())) {
-        return { result: JSON.stringify({ success: false, error: 'Invalid starts_at datetime' }) };
-      }
+      const startsAt = resolveBookingStart(
+        startsAtStr,
+        ctx.bookingContext,
+        ctx.visitorText,
+        new Date(),
+        timeZone,
+        parseBusinessDateTime,
+      );
+      if (!(startsAt instanceof Date)) return { result: JSON.stringify(startsAt) };
       if (startsAt.getTime() < Date.now()) {
         return {
           result: JSON.stringify({
