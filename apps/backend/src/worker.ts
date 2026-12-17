@@ -1,28 +1,31 @@
 import { prisma } from './db/prisma.js';
-import { startCleanupRunner } from './services/cleanup.js';
+import { createBackgroundWorkerRunner } from './services/background-workers.js';
 import { createCommunityDependencies } from './services/dependencies.js';
 import { createPrismaJobWorkerRunner } from './services/job-runner.js';
 import { startIndexCleanupRunner } from './services/index-cleanup.js';
-import { startOperatorNotifier, stopOperatorNotifier } from './services/operator-notifier.js';
 
 async function main() {
   const deps = createCommunityDependencies();
-  const jobRunner = await createPrismaJobWorkerRunner(deps.storage).start();
-  const cleanupRunner = startCleanupRunner();
-  const indexCleanupRunner = startIndexCleanupRunner();
-  await startOperatorNotifier();
+  const workers = await createBackgroundWorkerRunner(createPrismaJobWorkerRunner(deps.storage), [
+    { start: async () => startIndexCleanupRunner() },
+  ]).start();
 
   let shuttingDown = false;
   const shutdown = async (signal: NodeJS.Signals) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.info({ signal }, 'Worker shutdown started');
-    await jobRunner.stop();
-    clearInterval(cleanupRunner);
-    await indexCleanupRunner.stop();
-    stopOperatorNotifier();
-    await prisma.$disconnect();
-    console.info('Worker shutdown completed');
+    try {
+      await workers.stop().catch((error: unknown) => {
+        console.error('Background workers failed to stop', error);
+        process.exitCode = 1;
+      });
+      await prisma.$disconnect();
+      if (process.exitCode !== 1) console.info('Worker shutdown completed');
+    } catch (error) {
+      console.error('Worker shutdown failed', error);
+      process.exitCode = 1;
+    }
   };
 
   process.once('SIGTERM', () => void shutdown('SIGTERM'));

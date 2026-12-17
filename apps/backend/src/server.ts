@@ -26,9 +26,8 @@ import internalCronRoutes from './routes/internal/cron.js';
 import operatorRoutes from './routes/operator/index.js';
 import wsRoutes from './routes/ws/index.js';
 import healthRoutes from './routes/health.js';
-import { startJobRunner } from './services/job-runner.js';
-import { startCleanupRunner } from './services/cleanup.js';
-import { startOperatorNotifier, stopOperatorNotifier } from './services/operator-notifier.js';
+import { createBackgroundWorkerRunner } from './services/background-workers.js';
+import { createPrismaJobWorkerRunner } from './services/job-runner.js';
 import { prisma } from './db/prisma.js';
 import { isAdminOriginAllowed } from './services/origin-policy.js';
 import { checkQdrantConnection } from './adapters/vectorstore/qdrant.js';
@@ -191,19 +190,6 @@ export async function buildServer(
   // Internal routes (cron triggers etc. — protected by CRON_SECRET)
   await app.register(internalCronRoutes, { prefix: '/api/v1/internal' });
 
-  const backgroundRunners: NodeJS.Timeout[] = [];
-  if (options.startBackgroundWorkers === true) {
-    backgroundRunners.push(startJobRunner(app.deps.storage));
-    backgroundRunners.push(startCleanupRunner());
-    void startOperatorNotifier();
-  }
-
-  app.addHook('onClose', async () => {
-    for (const runner of backgroundRunners) clearInterval(runner);
-    stopOperatorNotifier();
-    await prisma.$disconnect();
-  });
-
   // Serve static files (widget.js, embed.js) from apps/backend/public/
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const publicDir = path.join(__dirname, '..', 'public');
@@ -244,6 +230,23 @@ export async function buildServer(
       return reply.type('text/html').send(adminIndexHtml);
     }
     return reply.status(404).send({ error: 'Not Found' });
+  });
+
+  const workers =
+    options.startBackgroundWorkers === true
+      ? await createBackgroundWorkerRunner(createPrismaJobWorkerRunner(app.deps.storage)).start()
+      : undefined;
+
+  app.addHook('onClose', async () => {
+    try {
+      await workers?.stop();
+    } catch (error) {
+      await prisma.$disconnect().catch((disconnectError: unknown) => {
+        app.log.error(disconnectError, 'Database disconnect failed');
+      });
+      throw error;
+    }
+    await prisma.$disconnect();
   });
 
   return app;
